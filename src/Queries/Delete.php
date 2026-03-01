@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Envms\FluentPDO\Queries;
 
 use Envms\FluentPDO\{Exception, Query};
@@ -18,15 +20,14 @@ use Envms\FluentPDO\{Exception, Query};
 class Delete extends Common
 {
 
-    private $ignore = false;
+    private bool $ignore = false;
 
     /**
-     * Delete constructor
+     * ! CHANGE: Support composite primary keys
      *
-     * @param Query  $fluent
-     * @param string $table
+     * @param array<int|string, mixed>|null $primaryKey
      */
-    public function __construct(Query $fluent, string $table)
+    public function __construct(Query $fluent, string $table, int|array|null $primaryKey = null)
     {
         $clauses = [
             'DELETE FROM' => [$this, 'getClauseDeleteFrom'],
@@ -42,6 +43,28 @@ class Delete extends Common
 
         $this->statements['DELETE FROM'] = $table;
         $this->statements['DELETE'] = $table;
+
+        if ($primaryKey === null) {
+            return;
+        }
+
+        $pkColumns = $fluent->getStructure()->getPrimaryKey($table);
+
+        if (!is_array($pkColumns)) {
+            $this->where($pkColumns, $primaryKey);
+            return;
+        }
+
+        if (!is_array($primaryKey)) {
+            throw new Exception("Table '$table' has composite primary key, array of values required");
+        }
+
+        foreach ($pkColumns as $column) {
+            if (!isset($primaryKey[$column])) {
+                throw new Exception("Missing value for primary key column '$column'");
+            }
+            $this->where($column, $primaryKey[$column]);
+        }
     }
 
     /**
@@ -61,7 +84,7 @@ class Delete extends Common
      *
      * @return string
      */
-    protected function buildQuery()
+    protected function buildQuery(): string
     {
         if ($this->statements['FROM']) {
             unset($this->clauses['DELETE FROM']);
@@ -77,20 +100,21 @@ class Delete extends Common
      *
      * @throws Exception
      *
-     * @return bool
+     * @return int|false
      */
-    public function execute()
+    public function execute(mixed $param = null): int|false
     {
         if (empty($this->statements['WHERE'])) {
             throw new Exception('Delete queries must contain a WHERE clause to prevent unwanted data loss');
         }
 
         $result = parent::execute();
-        if ($result) {
-            return $result->rowCount();
+
+        if (!$result instanceof Result && !$result instanceof \PDOStatement) {
+            return false;
         }
 
-        return false;
+        return $result->rowCount();
     }
 
     /**

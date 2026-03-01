@@ -1,12 +1,17 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Envms\FluentPDO\Queries;
 
 use DateTime, IteratorAggregate, PDO, PDOStatement;
 use Envms\FluentPDO\{Exception, Literal, Query, Regex, Structure, Utilities};
+use Envms\FluentPDO\Dialect\DialectInterface;
 
 /**
  * Base query builder
+ *
+ * @implements IteratorAggregate<int, array<string, mixed>>
  */
 abstract class Base implements IteratorAggregate
 {
@@ -17,24 +22,33 @@ abstract class Base implements IteratorAggregate
     /** @var float */
     private $executionTime;
 
-    /** @var bool */
+    /** @var bool|object|string - false=array, true=stdClass, string=class name */
     private $object = false;
 
     /** @var Query */
     protected $fluent;
 
-    /** @var PDOStatement|null|bool */
+    /** @var PDOStatement|null|false */
     protected $result;
 
-    /** @var array - definition clauses */
+    /** @var array<string, mixed> - definition clauses */
     protected $clauses = [];
-    /** @var array */
+    /** @var array<string, mixed> */
     protected $statements = [];
-    /** @var array */
+    /** @var array<string, mixed>|array<int|string, mixed> */
     protected $parameters = [];
+
+    /** @var DialectInterface */
+    protected readonly DialectInterface $dialect;
 
     /** @var Regex */
     protected $regex;
+
+    /** @var array<int|string, mixed>|null */
+    private ?array $builtParameters = null;
+
+    /** @var string|null */
+    private ?string $builtQuery = null;
 
     /** @var string */
     protected $message = '';
@@ -42,18 +56,25 @@ abstract class Base implements IteratorAggregate
     /** @var int */
     protected $currentFetchMode;
 
+    /** @var array<int, string> - used by Common for JOIN tracking, empty in Base */
+    protected $joins = [];
+
+    /** @var bool - tracks if query was executed (for __clone reset) */
+    private bool $executed = false;
+
     /**
      * BaseQuery constructor.
      *
      * @param Query $fluent
-     * @param       $clauses
+     * @param array<string, mixed> $clauses
      */
-    protected function __construct(Query $fluent, $clauses)
+    protected function __construct(Query $fluent, array $clauses)
     {
         $this->currentFetchMode = defined('PDO::FETCH_DEFAULT') ? PDO::FETCH_DEFAULT : PDO::FETCH_BOTH;
         $this->fluent = $fluent;
         $this->clauses = $clauses;
         $this->result = null;
+        $this->dialect = $fluent->getDialect();
 
         $this->initClauses();
 
@@ -79,42 +100,66 @@ abstract class Base implements IteratorAggregate
     private function initClauses(): void
     {
         foreach ($this->clauses as $clause => $value) {
-            if ($value) {
-                $this->statements[$clause] = [];
-                $this->parameters[$clause] = [];
-            } else {
+            if (!$value) {
                 $this->statements[$clause] = null;
                 $this->parameters[$clause] = null;
+                continue;
             }
+            $this->statements[$clause] = [];
+            $this->parameters[$clause] = [];
         }
+    }
+
+    /**
+     * Clear query state after execution to free memory
+     * ! IMPORTANT: Call this in execute() method
+     */
+    protected function clearState(): void
+    {
+        $this->statements = [];
+        $this->parameters = [];
+        $this->joins = [];
+        $this->executed = true;
+        // Keep $builtParameters and $builtQuery for getQuery()/getParameters() after execution
+    }
+
+    /**
+     * Check if query has been executed
+     */
+    protected function isExecuted(): bool
+    {
+        return $this->executed;
     }
 
     /**
      * Add statement for all clauses except WHERE
      *
-     * @param       $clause
-     * @param       $statement
-     * @param array $parameters
+     * @param string $clause
+     * @param string|array<int, string>|int|null $statement
+     * @param array<int, mixed> $parameters
      *
      * @return $this
      */
-    protected function addStatement($clause, $statement, $parameters = [])
+    protected function addStatement(string $clause, string|array|int|null $statement, array $parameters = []): self
     {
         if ($statement === null) {
             return $this->resetClause($clause);
         }
 
-        if ($this->clauses[$clause]) {
-            if (is_array($statement)) {
-                $this->statements[$clause] = array_merge($this->statements[$clause], $statement);
-            } else {
-                $this->statements[$clause][] = $statement;
-            }
-
-            $this->parameters[$clause] = array_merge($this->parameters[$clause], $parameters);
-        } else {
+        if (!$this->clauses[$clause]) {
             $this->statements[$clause] = $statement;
             $this->parameters[$clause] = $parameters;
+            return $this;
+        }
+
+        if (is_array($statement)) {
+            array_push($this->statements[$clause], ...$statement);
+        } else {
+            $this->statements[$clause][] = $statement;
+        }
+
+        if (!empty($parameters)) {
+            array_push($this->parameters[$clause], ...$parameters);
         }
 
         return $this;
@@ -123,27 +168,31 @@ abstract class Base implements IteratorAggregate
     /**
      * Add statement for all kind of clauses
      *
-     * @param        $statement
+     * @param string|array<int, string> $statement
      * @param string $separator - should be AND or OR
-     * @param array  $parameters
+     * @param array<int|string, mixed> $parameters - positional (? placeholders) or named (':name' => value)
      *
      * @return $this
      */
-    protected function addWhereStatement($statement, string $separator = 'AND', $parameters = [])
+    protected function addWhereStatement(string|array|null $statement, string $separator = 'AND', array $parameters = []): self
     {
         if ($statement === null) {
             return $this->resetClause('WHERE');
         }
 
-        if (is_array($statement)) {
-            foreach ($statement as $s) {
-                $this->statements['WHERE'][] = [$separator, $s];
-            }
-        } else {
-            $this->statements['WHERE'][] = [$separator, $statement];
+        $statements = is_array($statement) ? $statement : [$statement];
+        foreach ($statements as $s) {
+            $this->statements['WHERE'][] = [$separator, $s];
         }
 
-        $this->parameters['WHERE'] = array_merge($this->parameters['WHERE'], $parameters);
+        foreach ($parameters as $key => $value) {
+            $isNamedParam = is_string($key) && str_starts_with($key, ':');
+            if ($isNamedParam) {
+                $this->parameters['WHERE'][$key] = $value;
+            } else {
+                $this->parameters['WHERE'][] = $value;
+            }
+        }
 
         return $this;
     }
@@ -151,17 +200,16 @@ abstract class Base implements IteratorAggregate
     /**
      * Remove all prev defined statements
      *
-     * @param $clause
+     * @param string $clause
      *
      * @return $this
      */
-    protected function resetClause($clause)
+    protected function resetClause(string $clause): self
     {
-        $this->statements[$clause] = null;
         $this->parameters[$clause] = [];
-        if (isset($this->clauses[$clause]) && $this->clauses[$clause]) {
-            $this->statements[$clause] = [];
-        }
+        $this->statements[$clause] = (isset($this->clauses[$clause]) && $this->clauses[$clause])
+            ? []
+            : null;
 
         return $this;
     }
@@ -169,39 +217,53 @@ abstract class Base implements IteratorAggregate
     /**
      * Implements method from IteratorAggregate
      *
-     * @return PDOStatement
+     * @return \Traversable<int, array<string, mixed>|object>
      *
      * @throws Exception
      */
     #[\ReturnTypeWillChange]
-    public function getIterator()
+    public function getIterator(): \Traversable
     {
-        return $this->execute();
+        $result = $this->execute();
+        if ($result instanceof \Traversable) {
+            /** @var \Traversable<int, array<string, mixed>|object> $result */
+            return $result;
+        }
+
+        return new \EmptyIterator();
     }
 
     /**
      * Execute query with earlier added parameters
      *
-     * @return PDOStatement
+     * @return PDOStatement|Result|bool|int|string|null
      *
      * @throws Exception
      */
-    public function execute()
+    public function execute(mixed $param = null): PDOStatement|Result|bool|int|string|null
     {
         $startTime = microtime(true);
-
         $query = $this->buildQuery();
         $parameters = $this->buildParameters();
 
         $this->prepareQuery($query);
 
-        if ($this->result !== false) {
-            $this->setObjectFetchMode($this->result);
+        if (!$this->result instanceof PDOStatement) {
+            return $this->result;
+        }
 
-            $execTime = microtime(true);
+        $this->setObjectFetchMode($this->result);
+        $execTime = microtime(true);
+        $this->executeQuery($parameters, (float) $startTime, (float) $execTime);
+        $this->debug();
+        $this->clearState();
 
-            $this->executeQuery($parameters, $startTime, $execTime);
-            $this->debug();
+        if ($this->result instanceof PDOStatement && $this instanceof \Envms\FluentPDO\Queries\Select) {
+            return new Result(
+                $this->result,
+                $this->currentFetchMode,
+                $this->fluent->convertRead
+            );
         }
 
         return $this->result;
@@ -218,9 +280,9 @@ abstract class Base implements IteratorAggregate
     /**
      * Get PDOStatement result
      *
-     * @return PDOStatement|null|bool
+     * @return PDOStatement|null|false
      */
-    public function getResult()
+    public function getResult(): PDOStatement|null|false
     {
         return $this->result;
     }
@@ -228,15 +290,15 @@ abstract class Base implements IteratorAggregate
     /**
      * Get query parameters
      *
-     * @return array
+     * @return array<int|string, mixed>
      */
     public function getParameters(): array
     {
-        return $this->buildParameters();
+        return $this->builtParameters ?? $this->buildParameters();
     }
 
     /**
-     * @return array
+     * @return array<string, mixed>
      */
     public function getRawClauses(): array
     {
@@ -244,7 +306,7 @@ abstract class Base implements IteratorAggregate
     }
 
     /**
-     * @return array
+     * @return array<string, mixed>
      */
     public function getRawStatements(): array
     {
@@ -252,7 +314,7 @@ abstract class Base implements IteratorAggregate
     }
 
     /**
-     * @return array
+     * @return array<string, mixed>|array<int|string, mixed>
      */
     public function getRawParameters(): array
     {
@@ -299,23 +361,19 @@ abstract class Base implements IteratorAggregate
     {
         $query = $this->buildQuery();
 
-        if ($formatted) {
-            $query = Utilities::formatQuery($query);
-        }
-
-        return $query;
+        return $formatted ? Utilities::formatQuery($query) : $query;
     }
 
     /**
      * Select an item as object
      *
-     * @param object|boolean $object  If set to true, items are returned as stdClass, otherwise a class
-     *                                name can be passed and a new instance of this class is returned.
-     *                                Can be set to false to return items as an associative array.
+     * @param object|bool|string $object  If set to true, items are returned as stdClass, otherwise a class
+     *                                    name can be passed and a new instance of this class is returned.
+     *                                    Can be set to false to return items as an associative array.
      *
      * @return $this
      */
-    public function asObject($object = true)
+    public function asObject(object|bool|string $object = true)
     {
         $this->object = $object;
 
@@ -327,20 +385,23 @@ abstract class Base implements IteratorAggregate
      */
     protected function convertNullValues(): void
     {
-        $filterList = ['VALUES', 'ON DUPLICATE KEY UPDATE', 'SET'];
+        $nullableClauses = ['VALUES' => true, 'ON DUPLICATE KEY UPDATE' => true, 'SET' => true];
 
         foreach ($this->statements as $clause => $statement) {
-            if (in_array($clause, $filterList)) {
-                if (isset($statement[0])) {
-                    for ($i = 0, $iMax = count($statement); $i < $iMax; $i++) {
-                        foreach ($statement[$i] as $key => $value) {
-                            $this->statements[$clause][$i][$key] = Utilities::nullToLiteral($value);
-                        }
+            if (!isset($nullableClauses[$clause])) {
+                continue;
+            }
+
+            $isIndexedArray = isset($statement[0]);
+            if ($isIndexedArray) {
+                for ($i = 0, $iMax = count($statement); $i < $iMax; $i++) {
+                    foreach ($statement[$i] as $key => $value) {
+                        $this->statements[$clause][$i][$key] = Utilities::nullToLiteral($value);
                     }
-                } else {
-                    foreach ($statement as $key => $value) {
-                        $this->statements[$clause][$key] = Utilities::nullToLiteral($value);
-                    }
+                }
+            } else {
+                foreach ($statement as $key => $value) {
+                    $this->statements[$clause][$key] = Utilities::nullToLiteral($value);
                 }
             }
         }
@@ -352,55 +413,70 @@ abstract class Base implements IteratorAggregate
      * @return string
      * @throws Exception
      */
-    protected function buildQuery()
+    protected function buildQuery(): string
     {
+        if ($this->builtQuery !== null) {
+            return $this->builtQuery;
+        }
+
         if ($this->fluent->convertWrite === true) {
             $this->convertNullValues();
         }
 
-        $query = '';
-
+        $queryParts = [];
         foreach ($this->clauses as $clause => $separator) {
-            if ($this->clauseNotEmpty($clause)) {
-                if (is_string($separator)) {
-                    $query .= " {$clause} " . implode($separator, $this->statements[$clause]);
-                } elseif ($separator === null) {
-                    $query .= " {$clause} {$this->statements[$clause]}";
-                } elseif (is_callable($separator)) {
-                    $query .= $separator();
-                } else {
-                    throw new Exception("Clause '$clause' is incorrectly set to '$separator'.");
-                }
+            if (!$this->clauseNotEmpty($clause)) {
+                continue;
+            }
+
+            if (is_string($separator)) {
+                $queryParts[] = " {$clause} " . implode($separator, $this->statements[$clause]);
+            } elseif ($separator === null) {
+                $queryParts[] = " {$clause} {$this->statements[$clause]}";
+            } elseif (is_callable($separator)) {
+                $queryParts[] = $separator();
+            } else {
+                throw new Exception("Clause '$clause' is incorrectly set to '$separator'.");
             }
         }
 
-        return trim(str_replace(['\.', '\:'], ['.', ':'], $query));
+        $this->builtQuery = trim(str_replace(['\.', '\:'], ['.', ':'], implode('', $queryParts)));
+        return $this->builtQuery;
     }
 
     /**
-     * @return array
+     * @return array<int|string, mixed>
      */
     protected function buildParameters(): array
     {
+        if ($this->builtParameters !== null) {
+            return $this->builtParameters;
+        }
+
         $parameters = [];
         foreach ($this->parameters as $clauses) {
             if ($this->fluent->convertWrite === true) {
                 $clauses = Utilities::convertSqlWriteValues($clauses);
             }
 
-            if (is_array($clauses)) {
-                foreach ($clauses as $key => $value) {
-                    if (strpos($key, ':') === 0) { // these are named params e.g. (':name' => 'Mark')
-                        $parameters += [$key => $value];
-                    } else {
-                        $parameters[] = $value;
-                    }
+            if (!is_array($clauses)) {
+                if ($clauses !== false && $clauses !== null) {
+                    $parameters[] = $clauses;
                 }
-            } elseif ($clauses !== false && $clauses !== null) {
-                $parameters[] = $clauses;
+                continue;
+            }
+
+            foreach ($clauses as $key => $value) {
+                $isNamedParam = is_string($key) && str_starts_with($key, ':');
+                if ($isNamedParam) {
+                    $parameters[$key] = $value;
+                } else {
+                    $parameters[] = $value;
+                }
             }
         }
 
+        $this->builtParameters = $parameters;
         return $parameters;
     }
 
@@ -409,62 +485,36 @@ abstract class Base implements IteratorAggregate
      *
      * @return string
      */
-    protected function quote($value)
+    protected function quote(mixed $value): string
     {
-        if (!isset($value)) {
-            return "NULL";
+        if ($value === null) {
+            return 'NULL';
         }
 
-        if (is_array($value)) { // (a, b) IN ((1, 2), (3, 4))
-            return "(" . implode(", ", array_map([$this, 'quote'], $value)) . ")";
+        if (is_bool($value)) {
+            return $value ? '1' : '0';
         }
 
-        $value = $this->formatValue($value);
-        if (is_float($value)) {
-            return sprintf("%F", $value); // otherwise depends on setlocale()
+        if (is_array($value)) {
+            return '(' . implode(', ', array_map([$this, 'quote'], $value)) . ')';
         }
 
-        if ($value === true) {
-            return 1;
-        }
-
-        if ($value === false) {
-            return 0;
-        }
-
-        if (is_int($value) || $value instanceof Literal) { // number or SQL code - for example "NOW()"
-            return (string)$value;
-        }
-
-        return $this->fluent->getPdo()->quote($value);
+        // Use dialect instead of direct PDO::quote()
+        return $this->dialect->quoteValue($value);
     }
 
     /**
-     * @param $clause
+     * @param string $clause
      *
      * @return bool
      */
-    private function clauseNotEmpty($clause)
+    private function clauseNotEmpty(string $clause): bool
     {
-        if ((Utilities::isCountable($this->statements[$clause])) && $this->clauses[$clause]) {
-            return (bool)count($this->statements[$clause]);
+        if (!Utilities::isCountable($this->statements[$clause]) || !$this->clauses[$clause]) {
+            return (bool) $this->statements[$clause];
         }
 
-        return (bool)$this->statements[$clause];
-    }
-
-    /**
-     * @param \DateTime $val
-     *
-     * @return mixed
-     */
-    private function formatValue($val)
-    {
-        if ($val instanceof DateTime) {
-            return $val->format('Y-m-d H:i:s'); // may be driver specific
-        }
-
-        return $val;
+        return count($this->statements[$clause]) > 0;
     }
 
     /**
@@ -472,51 +522,47 @@ abstract class Base implements IteratorAggregate
      *
      * @throws Exception
      */
-    private function prepareQuery($query): void
+    private function prepareQuery(string $query): void
     {
         $this->result = $this->fluent->getPdo()->prepare($query);
 
-        /*
-         At this point, $result is a PDOStatement instance, or false.
-         PDO::prepare() does not reliably return errors. Some database drivers
-         do not support prepared statements, and PHP emulates them. Postgresql
-         does support prepared statements, but PHP does not call Postgresql's
-         prepare function until we call PDOStatement::execute() below.
-         If PDO::prepare() was consistent, this is where we would check
-         for prepare errors, such as invalid SQL.
-        */
+        if ($this->result !== false) {
+            return;
+        }
 
-        if ($this->result === false) {
-            $error = $this->fluent->getPdo()->errorInfo();
-            $this->message = "SQLSTATE: {$error[0]} - Driver Code: {$error[1]} - Message: {$error[2]}";
+        $error = $this->fluent->getPdo()->errorInfo();
+        $this->message = "SQLSTATE: {$error[0]} - Driver Code: {$error[1]} - Message: {$error[2]}";
 
-            if ($this->fluent->exceptionOnError === true) {
-                throw new Exception($this->message);
-            }
+        if ($this->fluent->exceptionOnError === true) {
+            throw new Exception($this->message);
         }
     }
 
     /**
-     * @param array $parameters
-     * @param int   $startTime
-     * @param int   $execTime
+     * @param array<int|string, mixed> $parameters
+     * @param float $startTime
+     * @param float $execTime
      *
      * @throws Exception
      */
-    private function executeQuery($parameters, $startTime, $execTime): void
+    private function executeQuery(array $parameters, float $startTime, float $execTime): void
     {
+        if (!$this->result instanceof PDOStatement) {
+            return;
+        }
+
         if ($this->result->execute($parameters) === true) {
             $this->executionTime = microtime(true) - $execTime;
             $this->totalTime = microtime(true) - $startTime;
-        } else {
-            $error = $this->result->errorInfo();
-            $this->message = "SQLSTATE: {$error[0]} - Driver Code: {$error[1]} - Message: {$error[2]}";
+            return;
+        }
 
-            if ($this->fluent->exceptionOnError === true) {
-                throw new Exception($this->message);
-            }
+        $error = $this->result->errorInfo();
+        $this->message = "SQLSTATE: {$error[0]} - Driver Code: {$error[1]} - Message: {$error[2]}";
+        $this->result = false;
 
-            $this->result = false;
+        if ($this->fluent->exceptionOnError === true) {
+            throw new Exception($this->message);
         }
     }
 
@@ -526,14 +572,13 @@ abstract class Base implements IteratorAggregate
     private function setObjectFetchMode(PDOStatement $result): void
     {
         if ($this->object !== false) {
-            if (class_exists($this->object)) {
-                $this->currentFetchMode = PDO::FETCH_CLASS;
-                $result->setFetchMode($this->currentFetchMode, $this->object);
-            } else {
-                $this->currentFetchMode = PDO::FETCH_OBJ;
-                $result->setFetchMode($this->currentFetchMode);
-            }
-        } elseif ($this->fluent->getPdo()->getAttribute(PDO::ATTR_DEFAULT_FETCH_MODE) === PDO::FETCH_BOTH) {
+            $useCustomClass = is_string($this->object) && class_exists($this->object);
+            $this->currentFetchMode = $useCustomClass ? PDO::FETCH_CLASS : PDO::FETCH_OBJ;
+            $result->setFetchMode($this->currentFetchMode, ...($useCustomClass ? [$this->object] : []));
+            return;
+        }
+
+        if ($this->fluent->getPdo()->getAttribute(PDO::ATTR_DEFAULT_FETCH_MODE) === PDO::FETCH_BOTH) {
             $this->currentFetchMode = PDO::FETCH_ASSOC;
             $result->setFetchMode($this->currentFetchMode);
         }
@@ -544,42 +589,88 @@ abstract class Base implements IteratorAggregate
      *
      * @throws Exception
      */
-    private function debug()
+    private function debug(): void
     {
-        if (!empty($this->fluent->debug)) {
-            if (!is_callable($this->fluent->debug)) {
-                $backtrace = '';
-                $query = $this->getQuery();
-                $parameters = $this->getParameters();
-                $debug = '';
+        if (empty($this->fluent->debug)) {
+            return;
+        }
 
-                if ($parameters) {
-                    $debug = '# parameters: ' . implode(', ', array_map([$this, 'quote'], $parameters)) . "\n";
-                }
+        if (is_callable($this->fluent->debug)) {
+            ($this->fluent->debug)($this);
+            return;
+        }
 
-                $debug .= $query;
+        $debug = $this->buildDebugOutput();
+        $output = $this->formatDebugOutput($debug);
 
-                foreach (debug_backtrace() as $backtrace) {
-                    if (isset($backtrace['file']) && !$this->regex->compareLocation($backtrace['file'])) {
-                        // stop at the first file outside the FluentPDO source
-                        break;
-                    }
-                }
+        if (defined('STDERR') && is_resource(STDERR)) {
+            fwrite(STDERR, $output);
+        } else {
+            echo $output;
+        }
+    }
 
-                $time = sprintf('%0.3f', $this->totalTime * 1000) . 'ms';
-                $rows = ($this->result) ? $this->result->rowCount() : 0;
-                $finalString = "# {$backtrace['file']}:{$backtrace['line']} ({$time}; rows = {$rows})\n{$debug}\n\n";
+    private function buildDebugOutput(): string
+    {
+        $parameters = $this->getParameters();
+        $debug = $parameters
+            ? '# parameters: ' . implode(', ', array_map([$this, 'quote'], $parameters)) . "\n"
+            : '';
+        $debug .= $this->getQuery();
 
-                // if STDERR is set, send there, otherwise just output the string
-                if (defined('STDERR') && is_resource(STDERR)) {
-                    fwrite(STDERR, $finalString);
-                } else {
-                    echo $finalString;
-                }
-            } else {
-                $debug = $this->fluent->debug;
-                $debug($this);
+        return $debug;
+    }
+
+    private function formatDebugOutput(string $debug): string
+    {
+        $backtrace = null;
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 15) as $frame) {
+            if (isset($frame['file']) && !$this->regex->compareLocation($frame['file'])) {
+                $backtrace = $frame;
+                break;
             }
         }
+
+        $time = sprintf('%0.3f', $this->totalTime * 1000) . 'ms';
+        $rows = ($this->result instanceof PDOStatement) ? $this->result->rowCount() : 0;
+        $file = $backtrace['file'] ?? 'unknown';
+        $line = $backtrace['line'] ?? 0;
+
+        return "# {$file}:{$line} ({$time}; rows = {$rows})\n{$debug}\n\n";
+    }
+
+    /**
+     * Deep clone arrays recursively (values like strings/objects are copied by reference).
+     *
+     * @param array<int|string, mixed> $array
+     * @return array<int|string, mixed>
+     */
+    private function deepCloneArray(array $array): array
+    {
+        $result = [];
+        foreach ($array as $key => $value) {
+            $result[$key] = is_array($value) ? $this->deepCloneArray($value) : $value;
+        }
+        return $result;
+    }
+
+    public function __clone(): void
+    {
+        $this->statements = array_map(
+            fn($stmt) => is_array($stmt) ? $this->deepCloneArray($stmt) : $stmt,
+            $this->statements
+        );
+
+        $this->parameters = array_map(
+            fn($param) => is_array($param) ? $this->deepCloneArray($param) : $param,
+            $this->parameters
+        );
+
+        $this->joins = [...$this->joins];
+
+        $this->result = null;
+        $this->executed = false;
+        $this->builtParameters = null;
+        $this->builtQuery = null;
     }
 }

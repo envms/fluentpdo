@@ -1,18 +1,20 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Envms\FluentPDO\Queries;
 
-use Envms\FluentPDO\{Exception, Literal, Query};
+use Envms\FluentPDO\{Exception, Literal, Query, Queries\Select};
 
 /** INSERT query builder
  */
 class Insert extends Base
 {
 
-    /** @var array */
+    /** @var array<int, string> */
     private $columns = [];
 
-    /** @var array */
+    /** @var array<int|string, mixed> */
     private $firstValue = [];
 
     /** @var bool */
@@ -20,21 +22,25 @@ class Insert extends Base
     /** @var bool */
     private $delayed = false;
 
+    /** @var Select|null */
+    private $selectQuery = null;
+
     /**
      * InsertQuery constructor.
      *
-     * @param Query     $fluent
-     * @param string    $table
-     * @param           $values
+     * @param Query  $fluent
+     * @param string $table
+     * @param array<int|string, mixed> $values
      *
      * @throws Exception
      */
-    public function __construct(Query $fluent, $table, $values)
+    public function __construct(Query $fluent, string $table, array $values)
     {
         $clauses = [
             'INSERT INTO'             => [$this, 'getClauseInsertInto'],
             'VALUES'                  => [$this, 'getClauseValues'],
             'ON DUPLICATE KEY UPDATE' => [$this, 'getClauseOnDuplicateKeyUpdate'],
+            'RETURNING'               => ', ',
         ];
         parent::__construct($fluent, $clauses);
 
@@ -68,23 +74,35 @@ class Insert extends Base
     /**
      * Add VALUES
      *
-     * @param $values
+     * @param array<int|string, mixed>|Select $values - array of values or Select query for INSERT SELECT
+     * @param array<int, string> $columns - target column names for INSERT SELECT (optional)
      *
      * @return Insert
      * @throws Exception
      */
-    public function values($values)
+    public function values(array|Select $values, array $columns = []): self
     {
-        if (!is_array($values)) {
-            throw new Exception('Param VALUES for INSERT query must be array');
+        // Handle INSERT SELECT
+        if ($values instanceof Select) {
+            $this->selectQuery = $values;
+            if (!empty($columns)) {
+                $this->columns = $columns;
+            }
+            // Ensure clauseNotEmpty includes VALUES when building query
+            $this->statements['VALUES'] = [['__insert_select__' => 1]];
+            return $this;
         }
 
+        // Handle regular VALUES arrays
         $first = current($values);
-        if (is_string(key($values))) {
-            // is one row array
+        $firstKey = key($values);
+
+        if (is_string($firstKey)) {
             $this->addOneValue($values);
-        } elseif (is_array($first) && is_string(key($first))) {
-            // this is multi values
+            return $this;
+        }
+
+        if (is_array($first) && is_string(key($first))) {
             foreach ($values as $oneValue) {
                 $this->addOneValue($oneValue);
             }
@@ -96,11 +114,11 @@ class Insert extends Base
     /**
      * Add ON DUPLICATE KEY UPDATE
      *
-     * @param array $values
+     * @param array<string, mixed> $values
      *
      * @return Insert
      */
-    public function onDuplicateKeyUpdate($values)
+    public function onDuplicateKeyUpdate(array $values): self
     {
         $this->statements['ON DUPLICATE KEY UPDATE'] = array_merge(
             $this->statements['ON DUPLICATE KEY UPDATE'], $values
@@ -112,21 +130,21 @@ class Insert extends Base
     /**
      * Execute insert query
      *
-     * @param mixed $sequence
+     * @param string|null $sequence
      *
      * @throws Exception
      *
-     * @return int|bool - Last inserted primary key
+     * @return int|string|false - Last inserted primary key (string for large integers)
      */
-    public function execute($sequence = null)
+    public function execute(mixed $sequence = null): int|string|false
     {
         $result = parent::execute();
 
-        if ($result) {
-            return $this->fluent->getPdo()->lastInsertId($sequence);
+        if (!$result instanceof \PDOStatement && !$result instanceof Result) {
+            return false;
         }
 
-        return false;
+        return $this->fluent->getPdo()->lastInsertId($sequence);
     }
 
     /**
@@ -136,15 +154,9 @@ class Insert extends Base
      *
      * @return bool
      */
-    public function executeWithoutId($sequence = null)
+    public function executeWithoutId($sequence = null): bool
     {
-        $result = parent::execute();
-
-        if ($result) {
-            return true;
-        }
-
-        return false;
+        return (bool) parent::execute();
     }
 
     /**
@@ -160,8 +172,19 @@ class Insert extends Base
      */
     protected function getClauseValues()
     {
+        // Handle INSERT SELECT
+        if ($this->selectQuery !== null) {
+            $columns = implode(', ', $this->columns);
+            $selectSql = $this->selectQuery->getQuery(false);
+            return " ($columns) $selectSql";
+        }
+
+        // Handle regular VALUES
         $valuesArray = [];
         foreach ($this->statements['VALUES'] as $rows) {
+            if (isset($rows['__insert_select__'])) {
+                continue; // Skip placeholder from INSERT SELECT
+            }
             // literals should not be parametrized.
             // They are commonly used to call engine functions or literals.
             // Eg: NOW(), CURRENT_TIMESTAMP etc
@@ -190,11 +213,11 @@ class Insert extends Base
     }
 
     /**
-     * @param $param
+     * @param mixed $param
      *
      * @return string
      */
-    protected function parameterGetValue($param)
+    protected function parameterGetValue(mixed $param): string
     {
         return $param instanceof Literal ? (string)$param : '?';
     }
@@ -203,61 +226,92 @@ class Insert extends Base
      * Removes all Literal instances from the argument
      * since they are not to be used as PDO parameters but rather injected directly into the query
      *
-     * @param $statements
+     * @param array<int|string, mixed> $statements
      *
-     * @return array
+     * @return array<int|string, mixed>
      */
-    protected function filterLiterals($statements)
+    protected function filterLiterals(array $statements): array
     {
-        $f = function ($item) {
-            return !$item instanceof Literal;
-        };
+        $isNotLiteral = fn($item) => !$item instanceof Literal;
 
-        return array_map(function ($item) use ($f) {
-            if (is_array($item)) {
-                return array_filter($item, $f);
-            }
-
-            return $item;
-        }, array_filter($statements, $f));
+        return array_map(
+            fn($item) => is_array($item) ? array_filter($item, $isNotLiteral) : $item,
+            array_filter($statements, $isNotLiteral)
+        );
     }
 
     /**
-     * @return array
+     * @return array<int|string, mixed>
      */
     protected function buildParameters(): array
     {
-        $this->parameters = array_merge(
-            $this->filterLiterals($this->statements['VALUES']),
+        $parameters = [];
+
+        // Handle INSERT SELECT parameters
+        if ($this->selectQuery !== null) {
+            $parameters = $this->selectQuery->getParameters();
+        } else {
+            // Handle regular VALUES parameters
+            $parameters = $this->filterLiterals($this->statements['VALUES']);
+        }
+
+        // Merge with ON DUPLICATE KEY UPDATE parameters
+        $parameters = array_merge(
+            $parameters,
             $this->filterLiterals($this->statements['ON DUPLICATE KEY UPDATE'])
         );
+
+        $this->parameters = $parameters;
 
         return parent::buildParameters();
     }
 
     /**
-     * @param array $oneValue
+     * @param array<int|string, mixed> $oneValue
      *
      * @throws Exception
      */
-    private function addOneValue($oneValue)
+    private function addOneValue(array $oneValue): void
     {
-        // check if all $keys are strings
         foreach ($oneValue as $key => $value) {
             if (!is_string($key)) {
                 throw new Exception('INSERT query: All keys of value array have to be strings.');
             }
         }
+
         if (!$this->firstValue) {
             $this->firstValue = $oneValue;
         }
+
         if (!$this->columns) {
-            $this->columns = array_keys($oneValue);
+            /** @phpstan-ignore arrayValues.list */
+            $this->columns = array_values(array_map('strval', array_keys($oneValue)));
         }
+
         if ($this->columns != array_keys($oneValue)) {
             throw new Exception('INSERT query: All VALUES have to same keys (columns).');
         }
+
         $this->statements['VALUES'][] = $oneValue;
+    }
+
+    /**
+     * Add RETURNING clause (PostgreSQL)
+     *
+     * @param string|array<string> $columns
+     *
+     * @return Insert
+     */
+    public function returning(string|array $columns): self
+    {
+        if (!$this->dialect->supportsFeature('returning')) {
+            throw new Exception('RETURNING clause is not supported by this database dialect');
+        }
+
+        $columns = is_array($columns) ? $columns : [$columns];
+        $this->statements['RETURNING'] = $columns;
+
+        return $this;
     }
 
 }

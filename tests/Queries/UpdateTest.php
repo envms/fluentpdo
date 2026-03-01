@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 require __DIR__ . '/../_resources/init.php';
 
 use PHPUnit\Framework\TestCase;
@@ -147,6 +149,18 @@ class UpdateTest extends TestCase
         self::assertEquals('UPDATE users LEFT JOIN country ON country.id = users.country_id SET `users`.`active` = :active WHERE `country`.`name` = :country',
             $query->getQuery(false));
         self::assertEquals([':active' => '1', ':country' => 'Slovakia'], $query->getParameters());
+    }
+
+    public function testUpdateReturning()
+    {
+        // Test that RETURNING throws exception for unsupported dialects
+        $query = $this->fluent->update('user')
+            ->set('name', 'John')
+            ->where('id', 1);
+
+        $this->expectException(\Envms\FluentPDO\Exception::class);
+        $this->expectExceptionMessage('RETURNING clause is not supported by this database dialect');
+        $query->returning('id');
     }
 
 }

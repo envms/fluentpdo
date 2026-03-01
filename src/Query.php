@@ -1,9 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Envms\FluentPDO;
 
 use PDO;
-use Envms\FluentPDO\Queries\{Insert, Select, Update, Delete};
+use Envms\FluentPDO\Dialect\{DialectInterface, DialectFactory};
+use Envms\FluentPDO\Queries\{Insert, Select, Update, Delete, Replace};
 
 /**
  * FluentPDO is a quick and light PHP library for rapid query building. It features a smart join builder, which automatically creates table joins.
@@ -22,10 +25,12 @@ use Envms\FluentPDO\Queries\{Insert, Select, Update, Delete};
  */
 class Query
 {
-    /** @var PDO */
-    protected $pdo;
+    /** @var PDO|null */
+    protected ?PDO $pdo;
     /** @var Structure */
-    protected $structure;
+    protected readonly Structure $structure;
+
+    protected readonly DialectInterface $dialect;
 
     /** @var bool|callable */
     public $debug = false;
@@ -45,22 +50,27 @@ class Query
     /** @var string */
     protected $separator;
 
-    /**
-     * Query constructor
-     *
-     * @param PDO        $pdo
-     * @param ?Structure $structure
-     */
-    public function __construct(PDO $pdo, ?Structure $structure = null)
-    {
+    public function __construct(
+        PDO $pdo,
+        ?Structure $structure = null,
+        ?DialectInterface $dialect = null
+    ) {
         $this->pdo = $pdo;
+        $this->structure = $structure ?? new Structure();
+        $this->dialect = $dialect ?? DialectFactory::create($pdo);
 
-        // if exceptions are already activated in PDO, activate them in Fluent as well
+        // Auto-enable exceptions if PDO has them
         if ($this->pdo->getAttribute(PDO::ATTR_ERRMODE) === PDO::ERRMODE_EXCEPTION) {
-            $this->throwExceptionOnError(true);
+            $this->exceptionOnError = true;
         }
+    }
 
-        $this->structure = ($structure instanceof Structure) ? $structure : new Structure();
+    /**
+     * ! NEW: Get dialect instance
+     */
+    public function getDialect(): DialectInterface
+    {
+        return $this->dialect;
     }
 
     /**
@@ -84,7 +94,8 @@ class Query
             $tableTable = $query->getFromTable();
             $tableAlias = $query->getFromAlias();
             $primaryKeyName = $this->structure->getPrimaryKey($tableTable);
-            $query = $query->where("$tableAlias.$primaryKeyName", $primaryKey);
+            $pkStr = is_array($primaryKeyName) ? implode(', ', $primaryKeyName) : $primaryKeyName;
+            $query = $query->where("$tableAlias.$pkStr", $primaryKey);
         }
 
         return $query;
@@ -100,12 +111,36 @@ class Query
      *
      * @throws Exception
      */
+    /**
+     * @param array<int|string, mixed> $values
+     */
     public function insertInto(?string $table = null, array $values = []): Insert
     {
         $this->setTableName($table);
         $table = $this->getFullTableName();
 
         return new Insert($this, $table, $values);
+    }
+
+    /**
+     * Create REPLACE INTO query (MySQL) / INSERT OR REPLACE (SQLite)
+     *
+     * @param ?string $table
+     * @param array   $values - accepts one or multiple rows, @see docs
+     *
+     * @return Replace
+     *
+     * @throws Exception
+     */
+    /**
+     * @param array<int|string, mixed> $values
+     */
+    public function replaceInto(?string $table = null, array $values = []): Replace
+    {
+        $this->setTableName($table);
+        $table = $this->getFullTableName();
+
+        return new Replace($this, $table, $values);
     }
 
     /**
@@ -119,7 +154,10 @@ class Query
      *
      * @throws Exception
      */
-    public function update(?string $table = null, $set = [], ?int $primaryKey = null): Update
+    /**
+     * @param array<string, mixed>|string $set
+     */
+    public function update(?string $table = null, array|string $set = [], ?int $primaryKey = null): Update
     {
         $this->setTableName($table);
         $table = $this->getFullTableName();
@@ -129,7 +167,8 @@ class Query
         $query->set($set);
         if ($primaryKey) {
             $primaryKeyName = $this->getStructure()->getPrimaryKey($this->table);
-            $query = $query->where($primaryKeyName, $primaryKey);
+            $pkStr = is_array($primaryKeyName) ? implode(', ', $primaryKeyName) : $primaryKeyName;
+            $query = $query->where($pkStr, $primaryKey);
         }
 
         return $query;
@@ -138,37 +177,33 @@ class Query
     /**
      * Create DELETE query
      *
-     * @param ?string $table
-     * @param ?int    $primaryKey delete only row by primary key
+     * @param ?string      $table
+     * @param int|array|null $primaryKey delete only row by primary key (supports composite keys)
      *
      * @return Delete
      *
      * @throws Exception
      */
-    public function delete(?string $table = null, ?int $primaryKey = null): Delete
+    /**
+     * @param array<int|string, mixed>|null $primaryKey
+     */
+    public function delete(?string $table = null, int|array|null $primaryKey = null): Delete
     {
         $this->setTableName($table);
         $table = $this->getFullTableName();
 
-        $query = new Delete($this, $table);
-
-        if ($primaryKey) {
-            $primaryKeyName = $this->getStructure()->getPrimaryKey($this->table);
-            $query = $query->where($primaryKeyName, $primaryKey);
-        }
-
-        return $query;
+        return new Delete($this, $table, $primaryKey);
     }
 
     /**
      * Create DELETE FROM query
      *
      * @param ?string $table
-     * @param ?int    $primaryKey
+     * @param int|array<int|string, mixed>|null $primaryKey delete only row by primary key (supports composite keys)
      *
      * @return Delete
      */
-    public function deleteFrom(?string $table = null, ?int $primaryKey = null): Delete
+    public function deleteFrom(?string $table = null, int|array|null $primaryKey = null): Delete
     {
         $args = func_get_args();
 
@@ -176,10 +211,47 @@ class Query
     }
 
     /**
+     * Execute operations within a database transaction
+     *
+     * @param callable $callback Callback receiving this Query instance for fluent operations
+     * @return mixed The return value of the callback
+     *
+     * @throws \Throwable Re-throws any exception from the callback after rollback
+     */
+    public function transaction(callable $callback): mixed
+    {
+        $pdo = $this->getPdo();
+        $wasInTransaction = $pdo->inTransaction();
+
+        if (!$wasInTransaction) {
+            $pdo->beginTransaction();
+        }
+
+        try {
+            $result = $callback($this);
+
+            if (!$wasInTransaction) {
+                $pdo->commit();
+            }
+
+            return $result;
+        } catch (\Throwable $e) {
+            if (!$wasInTransaction) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
      * @return PDO
+     * @throws Exception if connection was closed
      */
     public function getPdo(): PDO
     {
+        if ($this->pdo === null) {
+            throw new Exception('Database connection has been closed');
+        }
         return $this->pdo;
     }
 
@@ -192,7 +264,8 @@ class Query
     }
 
     /**
-     * Closes the \PDO connection to the database
+     * Closes the \PDO connection to the database.
+     * Sets the internal PDO reference to null. getPdo() will throw if called after close().
      */
     public function close(): void
     {

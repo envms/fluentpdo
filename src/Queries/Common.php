@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Envms\FluentPDO\Queries;
 
 use Envms\FluentPDO\{Exception, Literal, Utilities};
@@ -26,7 +28,7 @@ use Envms\FluentPDO\{Exception, Literal, Utilities};
 abstract class Common extends Base
 {
 
-    /** @var array - methods which are allowed to be called by the magic method __call() */
+    /** @var array<int, string> - methods which are allowed to be called by the magic method __call() */
     private $validMethods = [
         'comment',
         'from',
@@ -45,7 +47,7 @@ abstract class Common extends Base
         'rightJoin'
     ];
 
-    /** @var array - Query tables (also include table from clause FROM) */
+    /** @var array<int, string> - Query tables (also include table from clause FROM) */
     protected $joins = [];
 
     /** @var bool - Disable adding undefined joins to query? */
@@ -53,29 +55,26 @@ abstract class Common extends Base
 
     /**
      * @param string $name
-     * @param array  $parameters - first is $statement followed by $parameters
+     * @param array<int, mixed> $parameters - first is $statement followed by $parameters
      *
      * @return $this
      */
-    public function __call($name, $parameters = [])
+    public function __call(string $name, array $parameters = [])
     {
         if (!in_array($name, $this->validMethods)) {
             trigger_error("Call to invalid method " . get_class($this) . "::{$name}()", E_USER_ERROR);
         }
 
         $clause = Utilities::toUpperWords($name);
-
-        if ($clause == 'GROUP' || $clause == 'ORDER') {
-            $clause = "{$clause} BY";
-        }
-
-        if ($clause == 'COMMENT') {
-            $clause = "\n--";
-        }
+        $clause = match ($clause) {
+            'GROUP', 'ORDER' => "{$clause} BY",
+            'COMMENT' => "\n--",
+            default => $clause,
+        };
 
         $statement = array_shift($parameters);
 
-        if (strpos($clause, 'JOIN') !== false) {
+        if (str_contains($clause, 'JOIN')) {
             return $this->addJoinStatements($clause, $statement, $parameters);
         }
 
@@ -113,13 +112,13 @@ abstract class Common extends Base
     /**
      * Add where condition, defaults to appending with AND
      *
-     * @param string|array $condition  - possibly containing ? or :name (PDO syntax)
+     * @param string|array<string, mixed>|null $condition  - possibly containing ? or :name (PDO syntax)
      * @param mixed        $parameters
      * @param string       $separator - should be AND or OR
      *
      * @return $this
      */
-    public function where($condition, $parameters = [], $separator = 'AND')
+    public function where(string|array|null $condition, mixed $parameters = [], string $separator = 'AND')
     {
         if ($condition === null) {
             return $this->resetClause('WHERE');
@@ -129,11 +128,10 @@ abstract class Common extends Base
             return $this;
         }
 
-        if (is_array($condition)) { // where(["column1 > ?" => 1, "column2 < ?" => 2])
+        if (is_array($condition)) {
             foreach ($condition as $key => $val) {
                 $this->where($key, $val);
             }
-
             return $this;
         }
 
@@ -143,62 +141,87 @@ abstract class Common extends Base
             return $this->addWhereStatement($condition, $separator);
         }
 
-        /*
-         * Check that there are 2 arguments, a condition and a parameter value. If the condition contains
-         * a parameter (? or :name), add them; it's up to the dev to be valid sql. Otherwise it's probably
-         * just an identifier, so construct a new condition based on the passed parameter value.
-         */
-        if (count($args) >= 2 && !$this->regex->sqlParameter($condition)) {
-            // condition is column only
-            if (is_null($parameters)) {
-                return $this->addWhereStatement("$condition IS NULL", $separator);
-            } elseif ($args[1] === []) {
-                return $this->addWhereStatement('FALSE', $separator);
-            } elseif (is_array($args[1])) {
-                $in = $this->quote($args[1]);
-
-                return $this->addWhereStatement("$condition IN $in", $separator);
-            }
-
-            // don't parameterize the value if it's an instance of Literal
-            if ($parameters instanceof Literal) {
-                $condition = "{$condition} = {$parameters}";
-
-                return $this->addWhereStatement($condition, $separator);
-            } else {
-                $condition = "$condition = ?";
-            }
+        $hasParameterPlaceholder = $this->regex->sqlParameter($condition);
+        if (count($args) >= 2 && !$hasParameterPlaceholder) {
+            [$builtCondition, $builtParams] = $this->buildConditionFromValue($condition, $parameters, $args);
+            return $this->addWhereStatement($builtCondition, $separator, $builtParams);
         }
 
-        $args = [0 => $args[1]];
+        $params = is_array($parameters) ? $parameters : [$args[1]];
+        return $this->addWhereStatement($condition, $separator, $params);
+    }
 
-        // parameters can be passed as [1, 2, 3] and it will fill a condition like: id IN (?, ?, ?)
-        if (is_array($parameters) && !empty($parameters)) {
-            $args = $parameters;
+    /**
+     * @param array<int, mixed> $args
+     * @return array{0: string, 1: array<int|string, mixed>}
+     */
+    private function buildConditionFromValue(string $condition, mixed $parameters, array $args): array
+    {
+        if ($parameters === null) {
+            return ["$condition IS NULL", []];
         }
 
-        return $this->addWhereStatement($condition, $separator, $args);
+        if (is_array($args[1])) {
+            if (empty($args[1])) {
+                return ['1 = 0', []];
+            }
+            return ["$condition IN " . $this->quote($args[1]), []];
+        }
+
+        if ($parameters instanceof Literal) {
+            return ["{$condition} = {$parameters}", []];
+        }
+
+        return ["$condition = ?", [$parameters]];
     }
 
     /**
      * Add where appending with OR
      *
-     * @param string $condition  - possibly containing ? or :name (PDO syntax)
+     * @param string|array<string, mixed> $condition  - possibly containing ? or :name (PDO syntax)
      * @param mixed  $parameters
      *
      * @return $this
      */
-    public function whereOr($condition, $parameters = [])
+    public function whereOr(string|array $condition, mixed $parameters = [])
     {
-        if (is_array($condition)) { // where(["column1 > ?" => 1, "column2 < ?" => 2])
+        if (is_array($condition)) {
             foreach ($condition as $key => $val) {
                 $this->whereOr($key, $val);
             }
-
             return $this;
         }
 
         return $this->where($condition, $parameters, 'OR');
+    }
+
+    /**
+     * Add BETWEEN condition, defaults to appending with AND
+     *
+     * @param string $column
+     * @param mixed $min
+     * @param mixed $max
+     * @param string $separator - should be AND or OR
+     *
+     * @return $this
+     */
+    public function between(string $column, mixed $min, mixed $max, string $separator = 'AND')
+    {
+        return $this->addWhereStatement("$column BETWEEN ? AND ?", $separator, [$min, $max]);
+    }
+
+    /**
+     * Add BETWEEN condition appending with OR
+     *
+     * @param string $column
+     * @param mixed $min
+     * @param mixed $max
+     *
+     * @return $this
+     */
+    public function betweenOr(string $column, mixed $min, mixed $max)
+    {
+        return $this->between($column, $min, $max, 'OR');
     }
 
     /**
@@ -212,17 +235,15 @@ abstract class Common extends Base
     /**
      * @return string
      */
-    protected function getClauseWhere() {
+    protected function getClauseWhere(): string
+    {
         $firstStatement = array_shift($this->statements['WHERE']);
-        $query = " WHERE {$firstStatement[1]}"; // append first statement to WHERE without condition
+        $query = " WHERE {$firstStatement[1]}";
 
-        if (!empty($this->statements['WHERE'])) {
-            foreach ($this->statements['WHERE'] as $statement) {
-                $query .= " {$statement[0]} {$statement[1]}"; // [0] -> AND/OR [1] -> field = ?
-            }
+        foreach ($this->statements['WHERE'] as $statement) {
+            $query .= " {$statement[0]} {$statement[1]}";
         }
 
-        // put the first statement back onto the beginning of the array in case we want to run this again
         array_unshift($this->statements['WHERE'], $firstStatement);
 
         return $query;
@@ -231,49 +252,50 @@ abstract class Common extends Base
     /**
      * Statement can contain more tables (e.g. "table1.table2:table3:")
      *
-     * @param       $clause
-     * @param       $statement
-     * @param array $parameters
+     * @param string       $clause
+     * @param string|null  $statement
+     * @param array<int, mixed> $parameters
      *
      * @return $this
      */
-    private function addJoinStatements($clause, $statement, $parameters = [])
+    private function addJoinStatements(string $clause, ?string $statement, array $parameters = []): self
     {
         if ($statement === null) {
             $this->joins = [];
-
             return $this->resetClause('JOIN');
         }
 
-        if (array_search(substr($statement, 0, -1), $this->joins) !== false) {
+        [$joinAlias, $joinTable] = $this->setJoinNameAlias($statement);
+
+        // For raw joins with aliases, check the alias instead of statement substring
+        if ($joinAlias !== '' && in_array($joinAlias, $this->joins)) {
             return $this;
         }
 
-        list($joinAlias, $joinTable) = $this->setJoinNameAlias($statement);
-
-        if (strpos(strtoupper($statement), ' ON ') !== false || strpos(strtoupper($statement), ' USING') !== false) {
+        $statementUpper = strtoupper($statement);
+        if (str_contains($statementUpper, ' ON ') || str_contains($statementUpper, ' USING')) {
             return $this->addRawJoins($clause, $statement, $parameters, $joinAlias, $joinTable);
         }
 
         $mainTable = $this->setMainTable();
-
-        // if $joinTable does not end with a dot or colon, append one
-        if (!in_array(substr($joinTable, -1), ['.', ':'])) {
+        $lastChar = substr($joinTable, -1);
+        if ($lastChar !== '.' && $lastChar !== ':') {
             $joinTable .= '.';
         }
 
         $this->regex->tableJoin($joinTable, $matches);
 
-        // used for applying the table alias
+        if (empty($matches[1])) {
+            return $this;
+        }
+
         $lastItem = array_pop($matches[1]);
-        array_push($matches[1], $lastItem);
+        $matches[1][] = $lastItem;
 
         foreach ($matches[1] as $joinItem) {
             if ($this->matchTableWithJoin($mainTable, $joinItem)) {
-                // this is still the same table so we don't need to add the same join
                 continue;
             }
-
             $mainTable = $this->applyTableJoin($clause, $parameters, $mainTable, $joinItem, $lastItem, $joinAlias);
         }
 
@@ -283,99 +305,83 @@ abstract class Common extends Base
     /**
      * Create join string
      *
-     * @param        $clause
-     * @param        $mainTable
-     * @param        $joinTable
+     * @param string $clause
+     * @param string $mainTable
+     * @param string $joinTable
      * @param string $joinAlias
      *
      * @return string
      */
-    private function createJoinStatement($clause, $mainTable, $joinTable, $joinAlias = '')
+    private function createJoinStatement(string $clause, string $mainTable, string $joinTable, string $joinAlias = ''): string
     {
-        if (in_array(substr($mainTable, -1), [':', '.'])) {
+        $mainTableLast = substr($mainTable, -1);
+        if ($mainTableLast === ':' || $mainTableLast === '.') {
             $mainTable = substr($mainTable, 0, -1);
         }
 
         $referenceDirection = substr($joinTable, -1);
         $joinTable = substr($joinTable, 0, -1);
-        $asJoinAlias = '';
+        $asJoinAlias = $joinAlias !== '' ? " AS $joinAlias" : '';
+        $joinAlias = $joinAlias !== '' ? $joinAlias : $joinTable;
 
-        if (!empty($joinAlias)) {
-            $asJoinAlias = " AS $joinAlias";
-        } else {
-            $joinAlias = $joinTable;
-        }
-
-        if (in_array($joinAlias, $this->joins)) { // if the join exists don't create it again
+        if (in_array($joinAlias, $this->joins)) {
             return '';
-        } else {
-            $this->joins[] = $joinAlias;
         }
 
-        if ($referenceDirection == ':') { // back reference
+        $this->joins[] = $joinAlias;
+
+        if ($referenceDirection === ':') {
             $primaryKey = $this->getStructure()->getPrimaryKey($mainTable);
             $foreignKey = $this->getStructure()->getForeignKey($mainTable);
+            $pkStr = is_array($primaryKey) ? implode(', ', $primaryKey) : $primaryKey;
 
-            return " $clause $joinTable$asJoinAlias ON $joinAlias.$foreignKey = $mainTable.$primaryKey";
-        } else {
-            $primaryKey = $this->getStructure()->getPrimaryKey($joinTable);
-            $foreignKey = $this->getStructure()->getForeignKey($joinTable);
-
-            return " $clause $joinTable$asJoinAlias ON $joinAlias.$primaryKey = $mainTable.$foreignKey";
+            return " $clause $joinTable$asJoinAlias ON $joinAlias.$foreignKey = $mainTable.$pkStr";
         }
+
+        $primaryKey = $this->getStructure()->getPrimaryKey($joinTable);
+        $foreignKey = $this->getStructure()->getForeignKey($joinTable);
+        $pkStr = is_array($primaryKey) ? implode(', ', $primaryKey) : $primaryKey;
+
+        return " $clause $joinTable$asJoinAlias ON $joinAlias.$pkStr = $mainTable.$foreignKey";
     }
 
     /**
      * Create undefined joins from statement with column with referenced tables
      *
-     * @param string $statement
+     * @param string|array{0: string, 1: string} $statement
      *
-     * @return string - the rewritten $statement (e.g. tab1.tab2:col => tab2.col)
+     * @return string|array{0: string, 1: string} - the rewritten $statement (e.g. tab1.tab2:col => tab2.col)
      */
-    private function createUndefinedJoins($statement)
+    private function createUndefinedJoins(string|array $statement): string|array
     {
         if ($this->isEscapedJoin($statement)) {
             return $statement;
         }
 
         $separator = null;
-        // if we're in here, this is a where clause
         if (is_array($statement)) {
             $separator = $statement[0];
             $statement = $statement[1];
         }
 
-        // matches a table name made of any printable characters followed by a dot/colon,
-        // followed by any letters, numbers and most punctuation (to exclude '*')
         $this->regex->tableJoinFull($statement, $matches);
 
         foreach ($matches[1] as $join) {
-            // remove the trailing dot and compare with the joins we already have
             if (!in_array(substr($join, 0, -1), $this->joins)) {
                 $this->addJoinStatements('LEFT JOIN', $join);
             }
         }
 
-        // don't rewrite table from other databases
         foreach ($this->joins as $join) {
-            if (strpos($join, '.') !== false && strpos($statement, $join) === 0) {
-                // rebuild the where statement
-                if ($separator !== null) {
-                    $statement = [$separator, $statement];
-                }
-                
-                return $statement;
+            if (str_contains($join, '.') && str_starts_with($statement, $join)) {
+                return $separator !== null ? [$separator, $statement] : $statement;
             }
         }
 
         $statement = $this->regex->removeAdditionalJoins($statement);
+        $statement = is_array($statement) ? implode('', $statement) : (string) $statement;
 
-        // rebuild the where statement
-        if ($separator !== null) {
-            $statement = [$separator, $statement];
-        }
-
-        return $statement;
+        return $separator !== null ? [$separator, $statement] : $statement;
     }
 
     /**
@@ -383,99 +389,92 @@ abstract class Common extends Base
      *
      * @return string
      */
-    protected function buildQuery()
+    protected function buildQuery(): string
     {
-        // first create extra join from statements with columns with referenced tables
         $statementsWithReferences = ['WHERE', 'SELECT', 'GROUP BY', 'ORDER BY'];
 
         foreach ($statementsWithReferences as $clause) {
-            if (array_key_exists($clause, $this->statements)) {
-                $this->statements[$clause] = array_map([$this, 'createUndefinedJoins'], $this->statements[$clause]);
+            if (!array_key_exists($clause, $this->statements)) {
+                continue;
             }
+            $this->statements[$clause] = array_map([$this, 'createUndefinedJoins'], $this->statements[$clause]);
         }
 
         return parent::buildQuery();
     }
 
     /**
-     * @param $statement
+     * @param string|array{0: string, 1: string} $statement
      *
      * @return bool
      */
-    protected function isEscapedJoin($statement)
+    protected function isEscapedJoin(string|array $statement): bool
     {
-        if (is_array($statement)) {
-            $statement = $statement[1];
-        }
+        $stmt = is_array($statement) ? $statement[1] : $statement;
 
-        return !$this->isSmartJoinEnabled || strpos($statement, '\.') !== false || strpos($statement, '\:') !== false;
+        return !$this->isSmartJoinEnabled || str_contains($stmt, '\.') || str_contains($stmt, '\:');
     }
 
     /**
-     * @param $statement
+     * @param string $statement
      *
-     * @return array
+     * @return array{0: string, 1: string}
      */
-    private function setJoinNameAlias($statement)
+    private function setJoinNameAlias(string $statement): array
     {
-        $this->regex->tableAlias($statement, $matches); // store any found alias in $matches
+        $this->regex->tableAlias($statement, $matches);
         $joinAlias = '';
-        $joinTable = '';
+        $joinTable = $matches[1] ?? '';
 
-        if ($matches) {
-            $joinTable = $matches[1];
-            if (isset($matches[4]) && !in_array(strtoupper($matches[4]), ['ON', 'USING'])) {
-                $joinAlias = $matches[4];
-            }
+        if ($matches && isset($matches[4]) && !in_array(strtoupper($matches[4]), ['ON', 'USING'])) {
+            $joinAlias = $matches[4];
         }
 
         return [$joinAlias, $joinTable];
     }
 
     /**
-     * @param $table
-     * @param $joinItem
+     * @param string $table
+     * @param string $joinItem
      *
      * @return bool
      */
-    private function matchTableWithJoin($table, $joinItem)
+    private function matchTableWithJoin(string $table, string $joinItem): bool
     {
         return $table == substr($joinItem, 0, -1);
     }
 
     /**
-     * @param $clause
-     * @param $statement
-     * @param $parameters
-     * @param $joinAlias
-     * @param $joinTable
+     * @param string $clause
+     * @param string $statement
+     * @param array<int, mixed> $parameters
+     * @param string $joinAlias
+     * @param string $joinTable
      *
      * @return $this
      */
-    private function addRawJoins($clause, $statement, $parameters, $joinAlias, $joinTable)
+    private function addRawJoins(string $clause, string $statement, array $parameters, string $joinAlias, string $joinTable): self
     {
-        if (!$joinAlias) {
-            $joinAlias = $joinTable;
-        }
+        $joinAlias = $joinAlias !== '' ? $joinAlias : $joinTable;
 
         if (in_array($joinAlias, $this->joins)) {
             return $this;
-        } else {
-            $this->joins[] = $joinAlias;
-            $statement = " $clause $statement";
-
-            return $this->addStatement('JOIN', $statement, $parameters);
         }
+
+        $this->joins[] = $joinAlias;
+
+        return $this->addStatement('JOIN', " $clause $statement", $parameters);
     }
 
     /**
      * @return string
      */
-    private function setMainTable()
+    private function setMainTable(): string
     {
         if (isset($this->statements['FROM'])) {
             return $this->statements['FROM'];
-        } elseif (isset($this->statements['UPDATE'])) {
+        }
+        if (isset($this->statements['UPDATE'])) {
             return $this->statements['UPDATE'];
         }
 
@@ -483,38 +482,36 @@ abstract class Common extends Base
     }
 
     /**
-     * @param $clause
-     * @param $parameters
-     * @param $mainTable
-     * @param $joinItem
-     * @param $lastItem
-     * @param $joinAlias
+     * @param string $clause
+     * @param array<int, mixed> $parameters
+     * @param string $mainTable
+     * @param string $joinItem
+     * @param string $lastItem
+     * @param string $joinAlias
      *
-     * @return mixed
+     * @return string
      */
-    private function applyTableJoin($clause, $parameters, $mainTable, $joinItem, $lastItem, $joinAlias)
+    private function applyTableJoin(string $clause, array $parameters, string $mainTable, string $joinItem, string $lastItem, string $joinAlias): string
     {
-        $alias = '';
-
-        if ($joinItem == $lastItem) {
-            $alias = $joinAlias; // use $joinAlias only for $lastItem
-        }
-
+        $alias = $joinItem === $lastItem ? $joinAlias : '';
         $newJoin = $this->createJoinStatement($clause, $mainTable, $joinItem, $alias);
 
-        if ($newJoin) {
+        if ($newJoin !== '') {
             $this->addStatement('JOIN', $newJoin, $parameters);
         }
 
         return $joinItem;
     }
 
-    public function __clone()
+    public function __clone(): void
     {
+        parent::__clone();
+
         foreach ($this->clauses as $clause => $value) {
-            if (is_array($value) && $value[0] instanceof Common) {
-                $this->clauses[$clause][0] = $this;
+            if (!is_array($value) || !isset($value[0]) || !$value[0] instanceof Common) {
+                continue;
             }
+            $this->clauses[$clause][0] = $this;
         }
     }
 }

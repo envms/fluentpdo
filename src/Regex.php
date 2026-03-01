@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Envms\FluentPDO;
 
 /**
@@ -36,8 +38,9 @@ class Regex
      *
      * @return null|string|string[]
      */
-    public function splitClauses(string $subject)
+    public function splitClauses(mixed $subject): null|string|array
     {
+        $subject = (string) $subject;
         return preg_replace(
             '/\b(WHERE|FROM|GROUP BY|HAVING|ORDER BY|LIMIT|OFFSET|UNION|ON DUPLICATE KEY UPDATE|VALUES|SET)\b/',
             "\n$0",
@@ -90,9 +93,9 @@ class Regex
     /**
      * Match the first file outside of the Fluent source
      *
-     * @param string  $subject
-     * @param ?array  $matches
-     * @param ?string $directory
+     * @param string      $subject
+     * @param mixed       $matches
+     * @param string|null $directory
      *
      * @return false|int
      */
@@ -106,8 +109,9 @@ class Regex
     /**
      * Match the string "?" or ":param"
      *
-     * @param string     $subject
-     * @param array|null $matches
+     * @param string $subject
+     * @param mixed $matches
+     * @param-out array<int, string> $matches
      *
      * @return false|int
      */
@@ -119,15 +123,26 @@ class Regex
     /**
      * Match the UTF-8 string "table AS alias"
      *
-     * @param string     $subject
-     * @param array|null $matches
+     * @param string $subject
+     * @param mixed $matches
+     * @param-out array<int, string> $matches
      *
-     * @return false|int
+     * @return int|false
      */
-    public function tableAlias(string $subject, &$matches = null)
+    public function tableAlias(string $subject, &$matches = null): int|false
     {
+        // ! CHANGE: Support subquery JOINs like (SELECT...) alias ON condition
+        if (preg_match(
+            '/^\s*(\(.*\))\s+(?:AS\s+)?([' . self::SQLCHARS . ']+)\s+ON\s/uis',
+            $subject,
+            $matches
+        )) {
+            return 1;
+        }
+
+        // Original pattern for regular table aliases
         return preg_match(
-            '/`?([' . self::SQLCHARS . ']+[.:]?[' . self::SQLCHARS . '*]*)`?(\s+AS)?(\s+`?([' . self::SQLCHARS . ']*)`?)?/ui',
+            '/`?([' . self::SQLCHARS . ']+[.:]?[' . self::SQLCHARS . '*]*)`?(\\s+AS)?(\\s+`?([' . self::SQLCHARS . ']*)`?)?/ui',
             $subject,
             $matches
         );
@@ -136,8 +151,9 @@ class Regex
     /**
      * Match the UTF-8 string "table" or "table."
      *
-     * @param string     $subject
-     * @param array|null $matches
+     * @param string $subject
+     * @param mixed $matches
+     * @param-out array<int, array<int, string>> $matches
      *
      * @return false|int
      */
@@ -149,8 +165,9 @@ class Regex
     /**
      * Match the UTF-8 string "table." or "table.column"
      *
-     * @param string     $subject
-     * @param array|null $matches
+     * @param string $subject
+     * @param mixed $matches
+     * @param-out array<int, array<int, string>> $matches
      *
      * @return false|int
      */
