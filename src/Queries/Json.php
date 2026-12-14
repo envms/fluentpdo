@@ -1,41 +1,53 @@
 <?php
-namespace Envms\FluentPDO\Queries;
 
-use Envms\FluentPDO\{Query, Utilities};
+declare(strict_types=1);
 
 /**
- * Class Json
+ * This file is part of the FluentPDO package.
  *
- * @package Envms\FluentPDO\Queries
+ * FluentPDO is a quick and light PHP library for rapid query building. It features a smart join builder, which automatically creates table joins.
+ *
+ * For more information see readme.md
+ *
+ * @link      https://github.com/VitexSoftware/fluentpdo
+ * @author    Chris Bornhoft, start@env.ms
+ * @copyright 2012-2020 envms - Chris Bornhoft, Marek Lichtner
+ * @license   https://www.gnu.org/licenses/gpl-3.0.en.html GNU General Public License, version 3.0
+ *
+ * (G) 2025-2026 Vítězslav Dvořák <info@vitexsoftware.cz>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Envms\FluentPDO\Queries;
+
+use Envms\FluentPDO\Query;
+
+/**
+ * Class Json.
  */
 class Json extends Common
 {
-
-    /** @var mixed */
-    protected $fromTable;
-    /** @var mixed */
-    protected $fromAlias;
-    /** @var boolean */
-    protected $convertTypes = false;
+    protected mixed $fromTable;
+    protected mixed $fromAlias;
+    protected bool $convertTypes = false;
 
     /**
-     * Json constructor
-     *
-     * @param Query  $fluent
-     * @param string $table
+     * Json constructor.
      */
     public function __construct(Query $fluent, string $table)
     {
         $clauses = [
-            'SELECT'   => ', ',
-            'JOIN'     => [$this, 'getClauseJoin'],
-            'WHERE'    => [$this, 'getClauseWhere'],
+            'SELECT' => ', ',
+            'JOIN' => [$this, 'getClauseJoin'],
+            'WHERE' => [$this, 'getClauseWhere'],
             'GROUP BY' => ',',
-            'HAVING'   => ' AND ',
+            'HAVING' => ' AND ',
             'ORDER BY' => ', ',
-            'LIMIT'    => null,
-            'OFFSET'   => null,
-            "\n--"     => "\n--",
+            'LIMIT' => null,
+            'OFFSET' => null,
+            "\n--" => "\n--",
         ];
 
         parent::__construct($fluent, $clauses);
@@ -52,5 +64,4 @@ class Json extends Common
             $this->convertTypes = true;
         }
     }
-
 }

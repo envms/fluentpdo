@@ -1,39 +1,57 @@
 <?php
 
-namespace Envms\FluentPDO\Queries;
-
-use Envms\FluentPDO\{Exception, Query, Utilities};
+declare(strict_types=1);
 
 /**
- * SELECT query builder
+ * This file is part of the FluentPDO package.
+ *
+ * FluentPDO is a quick and light PHP library for rapid query building. It features a smart join builder, which automatically creates table joins.
+ *
+ * For more information see readme.md
+ *
+ * @link      https://github.com/VitexSoftware/fluentpdo
+ * @author    Chris Bornhoft, start@env.ms
+ * @copyright 2012-2020 envms - Chris Bornhoft, Marek Lichtner
+ * @license   https://www.gnu.org/licenses/gpl-3.0.en.html GNU General Public License, version 3.0
+ *
+ * (G) 2025-2026 Vítězslav Dvořák <info@vitexsoftware.cz>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Envms\FluentPDO\Queries;
+
+use Envms\FluentPDO\Exception;
+use Envms\FluentPDO\Query;
+use Envms\FluentPDO\Utilities;
+
+/**
+ * SELECT query builder.
  */
 class Select extends Common implements \Countable
 {
-
-    /** @var mixed */
-    private $fromTable;
-    /** @var mixed */
-    private $fromAlias;
+    private mixed $fromTable;
+    private mixed $fromAlias;
 
     /**
      * SelectQuery constructor.
      *
-     * @param Query     $fluent
-     * @param           $from
+     * @param mixed $from
      */
-    function __construct(Query $fluent, $from)
+    public function __construct(Query $fluent, $from)
     {
         $clauses = [
-            'SELECT'   => ', ',
-            'FROM'     => null,
-            'JOIN'     => [$this, 'getClauseJoin'],
-            'WHERE'    => [$this, 'getClauseWhere'],
+            'SELECT' => ', ',
+            'FROM' => null,
+            'JOIN' => [$this, 'getClauseJoin'],
+            'WHERE' => [$this, 'getClauseWhere'],
             'GROUP BY' => ',',
-            'HAVING'   => ' AND ',
+            'HAVING' => ' AND ',
             'ORDER BY' => ', ',
-            'LIMIT'    => null,
-            'OFFSET'   => null,
-            "\n--"     => "\n--"
+            'LIMIT' => null,
+            'OFFSET' => null,
+            "\n--" => "\n--",
         ];
         parent::__construct($fluent, $clauses);
 
@@ -43,13 +61,12 @@ class Select extends Common implements \Countable
         $this->fromAlias = end($fromParts);
 
         $this->statements['FROM'] = $from;
-        $this->statements['SELECT'][] = $this->fromAlias . '.*';
+        $this->statements['SELECT'][] = $this->fromAlias.'.*';
         $this->joins[] = $this->fromAlias;
     }
 
     /**
      * @param mixed $columns
-     * @param bool  $overrideDefault
      *
      * @return $this
      */
@@ -67,7 +84,9 @@ class Select extends Common implements \Countable
     }
 
     /**
-     * Return table name from FROM clause
+     * Return table name from FROM clause.
+     *
+     * @return null|string The table name from FROM clause
      */
     public function getFromTable()
     {
@@ -75,7 +94,9 @@ class Select extends Common implements \Countable
     }
 
     /**
-     * Return table alias from FROM clause
+     * Return table alias from FROM clause.
+     *
+     * @return null|string The table alias from FROM clause
      */
     public function getFromAlias()
     {
@@ -83,13 +104,13 @@ class Select extends Common implements \Countable
     }
 
     /**
-     * Returns a single column
+     * Returns a single column.
      *
-     * @param int $columnNumber
+     * @param int $columnNumber The zero-based column index to retrieve
      *
-     * @throws Exception
+     * @throws Exception When query execution fails
      *
-     * @return string
+     * @return false|string The column value or false if no data
      */
     public function fetchColumn(int $columnNumber = 0)
     {
@@ -101,14 +122,14 @@ class Select extends Common implements \Countable
     }
 
     /**
-     * Fetch first row or column
+     * Fetch first row or column.
      *
-     * @param string $column - column name or empty string for the whole row
-     * @param int    $cursorOrientation
+     * @param null|string $column            Column name or null for the whole row
+     * @param int         $cursorOrientation Cursor orientation for fetch operation
      *
-     * @throws Exception
+     * @throws Exception When query execution fails
      *
-     * @return mixed string, array or false if there is no row
+     * @return mixed Row data as string, array, object or false if there is no row
      */
     public function fetch(?string $column = null, int $cursorOrientation = \PDO::FETCH_ORI_NEXT)
     {
@@ -127,44 +148,45 @@ class Select extends Common implements \Countable
         }
 
         if ($row && $column !== null) {
-            if (is_object($row)) {
+            if (\is_object($row)) {
                 return $row->{$column};
-            } else {
-                return $row[$column];
             }
+
+            return $row[$column];
         }
 
         return $row;
     }
 
     /**
-     * Fetch pairs
+     * Fetch pairs as key-value array.
      *
-     * @param $key
-     * @param $value
-     * @param $object
+     * @param mixed $key    The column name or expression to use as array keys
+     * @param mixed $value  The column name or expression to use as array values
+     * @param mixed $object Whether to fetch as objects or arrays
      *
-     * @throws Exception
+     * @throws Exception When query execution fails
      *
-     * @return array|\PDOStatement
+     * @return array|false|\PDOStatement Array of key-value pairs or PDOStatement on success, false on failure
      */
     public function fetchPairs($key, $value, $object = false)
     {
-        if (($s = $this->select("$key, $value", true)->asObject($object)->execute()) !== false) {
+        if (($s = $this->select("{$key}, {$value}", true)->asObject($object)->execute()) !== false) {
             return $s->fetchAll(\PDO::FETCH_KEY_PAIR);
         }
 
         return $s;
     }
 
-    /** Fetch all row
+    /**
+     * Fetch all rows.
      *
-     * @param string $index      - specify index column. Allows for data organization by field using 'field[]'
-     * @param string $selectOnly - select columns which could be fetched
+     * @param string $index      Specify index column. Allows for data organization by field using 'field[]'
+     * @param string $selectOnly Select specific columns which should be fetched
      *
-     * @throws Exception
+     * @throws Exception When query execution fails
      *
-     * @return array|bool -  fetched rows
+     * @return array|bool Array of fetched rows or false on failure
      */
     public function fetchAll($index = '', $selectOnly = '')
     {
@@ -175,26 +197,26 @@ class Select extends Common implements \Countable
         }
 
         if ($selectOnly) {
-            $this->select($index . ', ' . $selectOnly, true);
+            $this->select($index.', '.$selectOnly, true);
         }
 
         if ($index) {
             return $this->buildSelectData($index, $indexAsArray);
-        } else {
-            if (($result = $this->execute()) !== false) {
-                if ($this->fluent->convertRead === true) {
-                    return Utilities::stringToNumeric($result, $result->fetchAll());
-                } else {
-                    return $result->fetchAll();
-                }
+        }
+
+        if (($result = $this->execute()) !== false) {
+            if ($this->fluent->convertRead === true) {
+                return Utilities::stringToNumeric($result, $result->fetchAll());
             }
 
-            return false;
+            return $result->fetchAll();
         }
+
+        return false;
     }
 
     /**
-     * \Countable interface doesn't break current select query
+     * \Countable interface doesn't break current select query.
      *
      * @throws Exception
      *
@@ -205,7 +227,7 @@ class Select extends Common implements \Countable
     {
         $fluent = clone $this;
 
-        return (int)$fluent->select('COUNT(*)', true)->fetchColumn();
+        return (int) $fluent->select('COUNT(*)', true)->fetchColumn();
     }
 
     /**
@@ -213,18 +235,18 @@ class Select extends Common implements \Countable
      *
      * @return \ArrayIterator|\PDOStatement
      */
-    public function getIterator()
+    public function getIterator(): \Traversable
     {
         if ($this->fluent->convertRead === true) {
             return new \ArrayIterator($this->fetchAll());
-        } else {
-            return $this->execute();
         }
+
+        return $this->execute();
     }
 
     /**
-     * @param $index
-     * @param $indexAsArray
+     * @param mixed $index
+     * @param mixed $indexAsArray
      *
      * @return array
      */
@@ -233,7 +255,7 @@ class Select extends Common implements \Countable
         $data = [];
 
         foreach ($this as $row) {
-            if (is_object($row)) {
+            if (\is_object($row)) {
                 $key = $row->{$index};
             } else {
                 $key = $row[$index];

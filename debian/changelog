@@ -1,0 +1,23 @@
+php-vitexsoftware-fluentpdo (3.0.4) UNRELEASED; urgency=medium
+
+  * PHPDoc update
+
+ -- vitex <info@vitexsoftware.cz>  Mon, 02 Feb 2026 02:56:19 +0100
+
+php-vitexsoftware-fluentpdo (3.0.3) unstable; urgency=medium
+
+  [ Vítězslav Vitex Dvořák ]
+  * Debian loading issues fixed
+
+ -- vitex <info@vitexsoftware.cz>  Mon, 02 Feb 2026 02:56:09 +0100
+
+php-vitexsoftware-fluentpdo (3.0.0) unstable; urgency=medium
+
+  [ Vítězslav Dvořák ]
+  * Initial Debian packaging of FluentPDO - PHP 8.1+ Edition
+  * Modernized fork of FluentPDO with strict typing and union types
+  * Requires PHP 8.1+ with PDO extension
+  * Smart join builder with automatic table joins
+  * Modern type declarations and enhanced features
+
+ -- Vítězslav Vitex Dvořák <info@vitexsoftware.cz>  Sat, 25 Oct 2025 13:50:49 +0200

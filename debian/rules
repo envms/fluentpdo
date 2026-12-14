@@ -1,0 +1,20 @@
+#!/usr/bin/make -f
+
+PKG_VERSION := $(shell dpkg-parsechangelog -S Version | sed 's/~.*//')
+PKG_SOURCE  := $(shell jq -r '.name' composer.json)
+
+%:
+	dh $@ --with phpcomposer
+
+override_dh_install:
+	dh_install
+	sed -i "s|'unknown'|'$(PKG_SOURCE)'|" \
+		debian/php-vitexsoftware-fluentpdo/usr/share/php/Envms/FluentPDO/autoload.php
+	sed -i "s|'0.0.0'|'$(PKG_VERSION)'|" \
+		debian/php-vitexsoftware-fluentpdo/usr/share/php/Envms/FluentPDO/autoload.php
+	mkdir -p debian/php-vitexsoftware-fluentpdo/usr/share/pkg-php-tools/autoloaders
+	cp debian/autoload.php debian/php-vitexsoftware-fluentpdo/usr/share/pkg-php-tools/autoloaders/php-vitexsoftware-fluentpdo
+
+override_dh_auto_test:
+	# Skip tests during package build
+	:
